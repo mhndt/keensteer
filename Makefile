@@ -1,5 +1,5 @@
 CC ?= cc
-VERSION = 1.1.2
+VERSION = 1.2.0
 PREFIX ?= /opt
 DESTDIR ?=
 SBINDIR ?= $(PREFIX)/sbin

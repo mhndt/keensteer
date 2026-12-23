@@ -33,7 +33,8 @@
 #define KS_OID_STA_RSN    0x0551
 
 #define KS_KDP_ELEMENT_LEN 167
-#define KS_KDP_WRAPPER_LEN 179
+#define KS_KDP_ELEMENT_EXT_LEN 215
+#define KS_KDP_WRAPPER_LEN (12 + KS_KDP_ELEMENT_EXT_LEN)
 
 enum ks_log_level {
 	KS_LOG_ERROR = 0,

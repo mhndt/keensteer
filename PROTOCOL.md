@@ -23,8 +23,13 @@ The private WEXT command is `0x8be1`. It is callable on the tested driver but
 is not listed by `SIOCGIWPRIV`, so that inventory is not a capability gate.
 There is no non-mutating KDP probe; real request failures are rejected without
 classifying the vendor return through errno. Source query OID `0x8409` and
-insert OID `0x840a` use a 179-byte buffer: four correlation/source IPv4 bytes,
-eight wrapper bytes, then the 167-byte element.
+insert OID `0x840a` use a 227-byte buffer: four correlation/source IPv4 bytes,
+eight wrapper bytes, then the element. The element is 167 bytes in the KN-2410
+3.5.6, 4.3.6, 5.1.8 and 5.1.10 drivers; the 5.2.2 driver extends it to 215
+bytes for SHA-384 FT and keeps the first 167 bytes unchanged. The older drivers
+allocate the request length plus one, never read past the legacy element and
+emit 167-byte elements, so one 227-byte request serves both formats. Other
+versions and models have not been inspected.
 
 ```text
 00  2  ff ff
@@ -45,13 +50,33 @@ eight wrapper bytes, then the 167-byte element.
 a3  4  reassociation value
 ```
 
+KeeneticOS 5.2 extension, present when the length is 215:
+
+```text
+0d  1  PMK-R0/R1 length: 32 (SHA-256) or 48 (SHA-384), 0 in a 0xa0 cache miss
+a7 48  full-length PMK-R1
+```
+
+The 5.2 `FT_QueryKeyInfoForKDP` derives PMK-R1 into `0xa7`, copies its first
+32 bytes to `0x71` and stores the cached key length at `0x0d`, so a legacy-sized
+`0x8409` buffer would be written past its end. Its `FT_KDP_KeyResponseToUs`
+takes the extended path when the request length minus four is at least 215,
+reading the length at `0x0d` and the key at `0xa7`; its legacy path also reads
+`0xa7` when an R1KH entry already exists. keensteer therefore always sends 227
+bytes, zero past the legacy element for `0x8409`, and length 32 with a copy of
+PMK-R1 at `0xa7` for `0x840a`. Signals `0xa0` and `0xa1` are accepted with
+either element length and reduced to the first 167 bytes. A 215-byte `0xa1`
+must report length 32 and an identical key at `0x71` and `0xa7`; a SHA-384 key
+is refused because RRB carries a 32-byte PMK-R1, and the roam falls back to
+full authentication.
+
 The pairwise selector is `00 0f ac 04` (CCMP). The AKM selector is `00 0f ac 09` (FT-SAE) or `00 0f ac 04` (FT-PSK); a `0x8409` response is accepted for either, so a WPA2-PSK station roaming off the Keenetic is bridged as well as a WPA3-SAE one. The KN-2410 5.1.8 driver stores the pairwise and AKM selectors with the entry and `FT_AuthReqRsnValidation`, `FT_AuthConfirmRsnValidation` and `FT_AssocReqRsnValidation` compare the AKM with the station's RSN element, answering status 43 on a mismatch; the first also compares the pairwise selector, answering status 42. An entry whose PMK-R1 is unchanged is not stamped again, so a wrong stamp lasts until the entry expires. The tested insert uses reassociation value 20.
 
 RRB and signal `0xa0` carry no AKM, so the `0x840a` insert for a pulled key takes it from the driver. `FT_AuthReqRsnValidation` validates the station's RSN element before raising signal `0xa0`, so at that point the MAC table entry holds the AKM of this roam. Query OID `0x0551` (`RTMPIoctlQueryStaRsn`) reads it through the same private ioctl: a 22-byte buffer holding the STA, then the AKM bitmap and three further words in host order. Bit 9 (`0x200`) is FT-PSK and bit 14 (`0x4000`) is FT-SAE. The driver answers success and leaves the buffer untouched when the STA has no entry, and it ORs the suites of later validations into a retained entry. Exactly one of the two bits selects the selector, which is kept with the pending PULL and cleared with it. A failed query, or any other bitmap, leaves FT-SAE. This covers WPA2-only and mixed networks alike and holds no per-station state.
 
 A pushed key has no such query, because no authentication is in progress, so it is stamped FT-SAE and an FT-PSK station is refused until the entry expires. OpenWrt peers must therefore keep `pmk_r1_push` at 0 for FT-PSK, and `ft_psk_generate_local` at 0 so that hostapd stores the PMK-R0 a PULL asks for. Query OID `0x0511` is not used to read the network type: `SecAuthModeNewToOld` has no WPA3 mapping and reports WPA2-only and mixed WPA2/WPA3 alike.
 
-EtherType `0xeeee` signal `0x50` has an 11-byte body. The receive ifindex selects the source BSS and the STA starts at frame offset `0x34`. The prewarm query generated from signal `0x50` clears PMKR0Name and supplies the configured local R0KH-ID and actual target R1KH-ID. The ioctl interface supplies the initial BSS, but a normal live station entry overrides it with the station's BSS index. `FT_QueryKeyInfoForKDP()` looks up the type-1 cache entry by effective BSS and STA; zero PMKR0Name accepts that entry and nonzero PMKR0Name must match it exactly. Request R0KH-ID is not a lookup key. The response R0KH-ID is overwritten from the effective BSS and must equal the request identity, which detects selection of another local BSS.
+EtherType `0xeeee` signal `0x50` has an 11-byte body in the KN-2410 5.1.10 and 5.2.2 drivers and a 9-byte body in 4.3.6, with the STA at the same offset; the 3.5.6 driver never raises it, so no prewarm query is sent there and keys move only on a PULL. The receive ifindex selects the source BSS and the STA starts at frame offset `0x34`. The prewarm query generated from signal `0x50` clears PMKR0Name and supplies the configured local R0KH-ID and actual target R1KH-ID. The ioctl interface supplies the initial BSS, but a normal live station entry overrides it with the station's BSS index. `FT_QueryKeyInfoForKDP()` looks up the type-1 cache entry by effective BSS and STA; zero PMKR0Name accepts that entry and nonzero PMKR0Name must match it exactly. Request R0KH-ID is not a lookup key. The response R0KH-ID is overwritten from the effective BSS and must equal the request identity, which detects selection of another local BSS.
 
 Signal `0xa0` carries a target cache-miss element at `0x32`. The tested constructor zeroes the element, then writes the header, STA, nonzero PMKR0Name, target R1KH and equal S1KH. It does not populate R0KH MAC or R0KH-ID. A request without R0KH-ID is sent to each configured compatible R0 peer, bounded by the peer and pending-table limits; the first authenticated matching response consumes the group. A variant supplying a nonzero R0KH-ID must match exactly one configured peer. Signal `0xa1` carries correlation bytes at `0x2e` and the response element at `0x32`. It must match correlation, source ifindex, STA, S1KH, local R0KH-ID, local R0KH MAC, target R1KH and deadline before it is consumed.
 

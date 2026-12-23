@@ -540,6 +540,9 @@ static int priv_ioctl(struct ks_state *s, int bss, uint16_t oid, uint8_t *buf, s
 	return ioctl(s->ioctl_fd, KS_MTK_PRIV_IOCTL, &wrq) < 0 ? -1 : 0;
 }
 
+static void kdp_wrapper_add_key(uint8_t req[KS_KDP_WRAPPER_LEN],
+				const struct ks_kdp_element *element);
+
 int ks_backend_ft_query(struct ks_state *s, int bss_index,
 			const struct ks_kdp_element *element, uint32_t correlation)
 {
@@ -568,6 +571,7 @@ int ks_backend_ft_insert(struct ks_state *s, int bss_index, struct in_addr sourc
 	char mac[18];
 
 	if (!source.s_addr || ks_kdp_build_wrapper(source.s_addr, element, req)) return -1;
+	kdp_wrapper_add_key(req, element);
 	rc = priv_ioctl(s, bss_index, KS_OID_FT_INSERT, req, sizeof(req));
 	ks_secure_clear(req, sizeof(req));
 	if (rc && bss_index >= 0 && (size_t) bss_index < s->cfg.n_bss &&
@@ -904,6 +908,9 @@ int ks_backend_handle_netlink(struct ks_state *s)
 #define KDP_AKM       0x9b
 #define KDP_LIFETIME  0x9f
 #define KDP_REASSOC   0xa3
+#define KDP_KEY_LEN    0x0d
+#define KDP_PMK_R1_EXT 0xa7
+#define KDP_PMK_R1_LEN 32
 
 static const uint8_t ccmp[4] = { 0x00, 0x0f, 0xac, 0x04 };
 static const uint8_t ft_sae[4] = { 0x00, 0x0f, 0xac, 0x09 };
@@ -944,10 +951,10 @@ int ks_kdp_parse_signal50(const uint8_t *frame, size_t len, int ifindex,
 {
 	uint32_t plen;
 	(void) ifindex;
-	if (!frame || len < 61 || !out || !sta || frame[12] != 0xee || frame[13] != 0xee ||
+	if (!frame || len < 59 || !out || !sta || frame[12] != 0xee || frame[13] != 0xee ||
 	    frame[0x20] != 0x50) return -1;
 	plen = ks_get_be32(frame + 0x2a);
-	if (plen != 11 || 0x32u + plen > len || !ks_mac_unicast(frame + 0x34)) return -1;
+	if ((plen != 9 && plen != 11) || 0x32u + plen > len || !ks_mac_unicast(frame + 0x34)) return -1;
 	memset(out, 0, sizeof(*out));
 	memcpy(out->raw, "\xff\xff\x00\xa3\x00\x0e\x2e", 7);
 	memcpy(out->raw + KDP_STA, frame + 0x34, 6);
@@ -956,23 +963,44 @@ int ks_kdp_parse_signal50(const uint8_t *frame, size_t len, int ifindex,
 	return 0;
 }
 
+static const uint8_t *kdp_signal(const uint8_t *frame, size_t len, uint8_t type,
+				 uint32_t *elen)
+{
+	uint32_t plen;
+	if (!frame || len < 0x32 || frame[12] != 0xee || frame[13] != 0xee ||
+	    frame[0x20] != type) return NULL;
+	plen = ks_get_be32(frame + 0x2a);
+	if ((plen != KS_KDP_ELEMENT_LEN && plen != KS_KDP_ELEMENT_EXT_LEN) ||
+	    len - 0x32 < plen) return NULL;
+	*elen = plen;
+	return frame + 0x32;
+}
+
 int ks_kdp_parse_signala1(const uint8_t *frame, size_t len, uint32_t *correlation,
 			  struct ks_kdp_element *out)
 {
-	if (!frame || len < 217 || frame[12] != 0xee || frame[13] != 0xee ||
-	    frame[0x20] != 0xa1 || ks_get_be32(frame + 0x2a) != KS_KDP_ELEMENT_LEN)
+	const uint8_t *p;
+	uint32_t plen;
+
+	if (!(p = kdp_signal(frame, len, 0xa1, &plen))) return -1;
+	if (plen == KS_KDP_ELEMENT_EXT_LEN &&
+	    (p[KDP_KEY_LEN] != KDP_PMK_R1_LEN ||
+	     memcmp(p + KDP_PMK_R1, p + KDP_PMK_R1_EXT, KDP_PMK_R1_LEN)))
 		return -1;
 	if (correlation) memcpy(correlation, frame + 0x2e, 4);
-	return ks_kdp_parse_element(frame + 0x32, KS_KDP_ELEMENT_LEN, out);
+	if (ks_kdp_parse_element(p, KS_KDP_ELEMENT_LEN, out)) return -1;
+	out->raw[KDP_KEY_LEN] = 0;
+	return 0;
 }
 
 int ks_kdp_parse_signala0(const uint8_t *frame, size_t len,
 			  struct ks_kdp_element *out)
 {
-	if (!frame || len < 217 || frame[12] != 0xee || frame[13] != 0xee ||
-	    frame[0x20] != 0xa0 || ks_get_be32(frame + 0x2a) != KS_KDP_ELEMENT_LEN)
-		return -1;
-	frame += 0x32;
+	uint32_t plen;
+
+	if (!(frame = kdp_signal(frame, len, 0xa0, &plen))) return -1;
+	if (plen == KS_KDP_ELEMENT_EXT_LEN &&
+	    frame[KDP_KEY_LEN] && frame[KDP_KEY_LEN] != KDP_PMK_R1_LEN) return -1;
 	if (!out ||
 	    !ks_mac_unicast(frame + KDP_STA) ||
 	    !ks_mac_unicast(frame + KDP_R1KH) ||
@@ -983,6 +1011,7 @@ int ks_kdp_parse_signala0(const uint8_t *frame, size_t len,
 	     all_zero(frame + KDP_R0KH_ID, frame[KDP_R0KH_LEN])))
 		return -1;
 	memcpy(out->raw, frame, KS_KDP_ELEMENT_LEN);
+	out->raw[KDP_KEY_LEN] = 0;
 	return 0;
 }
 
@@ -993,7 +1022,15 @@ int ks_kdp_build_wrapper(uint32_t correlation, const struct ks_kdp_element *elem
 	memset(out, 0, KS_KDP_WRAPPER_LEN);
 	memcpy(out, &correlation, 4);
 	memcpy(out + 12, element->raw, KS_KDP_ELEMENT_LEN);
+	out[12 + KDP_KEY_LEN] = 0;
 	return 0;
+}
+
+static void kdp_wrapper_add_key(uint8_t req[KS_KDP_WRAPPER_LEN],
+				const struct ks_kdp_element *element)
+{
+	req[12 + KDP_KEY_LEN] = KDP_PMK_R1_LEN;
+	memcpy(req + 12 + KDP_PMK_R1_EXT, element->raw + KDP_PMK_R1, KDP_PMK_R1_LEN);
 }
 
 static void kdp_sta_akm(struct ks_state *s, int bss, struct ks_kdp_element *e)

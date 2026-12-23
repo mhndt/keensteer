@@ -741,6 +741,100 @@ static int test_kdp(void)
 	return 0;
 }
 
+static int test_kdp_keenetic52(void)
+{
+	uint8_t sta[6] = { 0x02, 1, 2, 3, 4, 5 };
+	uint8_t r1[6] = { 0x02, 6, 7, 8, 9, 10 };
+	uint8_t r0mac[6] = { 0x02, 11, 12, 13, 14, 15 };
+	uint8_t n0[16], n1[16], key[32], wrapper[KS_KDP_WRAPPER_LEN], parsed_sta[6];
+	uint8_t f50[61] = {0};
+	uint8_t fa0[0x32 + KS_KDP_ELEMENT_EXT_LEN], fa1[0x32 + KS_KDP_ELEMENT_EXT_LEN];
+	struct ks_kdp_element request, response, assoc, parsed;
+	struct ks_state s;
+	uint16_t oid;
+	uint32_t corr = htonl(0x7f000001u), got;
+	size_t i, ioctl_len;
+	unsigned int rrb_count, ioctl_count;
+	int ioctl_bss;
+
+	for (i = 0; i < sizeof(n0); i++) n0[i] = (uint8_t) (i + 1);
+	for (i = 0; i < sizeof(n1); i++) n1[i] = (uint8_t) (i + 0x21);
+	for (i = 0; i < sizeof(key); i++) key[i] = (uint8_t) (i + 0x41);
+
+	kdp_request(&request, sta, NULL, 0, n0, r1);
+	memset(fa0, 0, sizeof(fa0)); fa0[12] = fa0[13] = 0xee; fa0[0x20] = 0xa0;
+	ks_put_be32(fa0 + 0x2a, KS_KDP_ELEMENT_EXT_LEN);
+	memcpy(fa0 + 0x32, request.raw, sizeof(request.raw));
+	memcpy(fa0 + 0x32, "\xff\xff\xd3\x00", 4);
+	CHECK(!ks_kdp_parse_signala0(fa0, sizeof(fa0), &parsed));
+	CHECK(!memcmp(parsed.raw + 7, request.raw + 7, sizeof(request.raw) - 7));
+	for (i = 0; i < sizeof(fa0); i++) CHECK(ks_kdp_parse_signala0(fa0, i, &parsed) < 0);
+	fa0[0x32 + 0x0d] = 32;
+	CHECK(!ks_kdp_parse_signala0(fa0, sizeof(fa0), &parsed) && !parsed.raw[0x0d]);
+	fa0[0x32 + 0x0d] = 48; CHECK(ks_kdp_parse_signala0(fa0, sizeof(fa0), &parsed) < 0);
+	fa0[0x32 + 0x0d] = 0;
+	ks_put_be32(fa0 + 0x2a, KS_KDP_ELEMENT_EXT_LEN - 1);
+	CHECK(ks_kdp_parse_signala0(fa0, sizeof(fa0), &parsed) < 0);
+	ks_put_be32(fa0 + 0x2a, KS_KDP_ELEMENT_EXT_LEN + 1);
+	CHECK(ks_kdp_parse_signala0(fa0, sizeof(fa0), &parsed) < 0);
+	ks_put_be32(fa0 + 0x2a, KS_KDP_ELEMENT_LEN);
+	CHECK(!ks_kdp_parse_signala0(fa0, sizeof(fa0), &parsed));
+
+	memset(&s, 0, sizeof(s));
+	ks_config_defaults(&s.cfg); s.cfg.ft_enabled = true; s.rrb_key_loaded = true;
+	s.packet_fd = s.ioctl_fd = -2; s.transport_ifindex = 1; s.cfg.n_bss = 1;
+	s.cfg.bss[0].active = s.cfg.bss[0].mtk_kdp = true; s.cfg.bss[0].ifindex = 9;
+	memcpy(s.cfg.bss[0].bssid, r0mac, 6); memcpy(s.cfg.bss[0].r0kh_id, "keenetic-r0", 11);
+	s.cfg.bss[0].r0kh_id_len = 11;
+	s.cfg.n_ft_peers = 1; s.cfg.ft_peers[0].used = s.cfg.ft_peers[0].sink_ready = true;
+	memcpy(s.cfg.ft_peers[0].r1kh_id, r1, 6);
+	memcpy(s.cfg.ft_peers[0].transport, (uint8_t[]) { 0x02, 9, 8, 7, 6, 5 }, 6);
+	memcpy(s.cfg.ft_peers[0].r0kh_id, "remote", 6);
+	s.cfg.ft_peers[0].r0kh_id_len = 6;
+	s.cfg.ft_peers[0].peer_ip.s_addr = corr;
+
+	f50[12] = f50[13] = 0xee; f50[0x20] = 0x50;
+	ks_put_be32(f50 + 0x2a, 11); memcpy(f50 + 0x34, sta, 6);
+	CHECK(!ks_kdp_parse_signal50(f50, sizeof(f50), 9, &assoc, parsed_sta));
+	ks_mtk_test_reset();
+	CHECK(ks_kdp_prewarm_event(&s, 0, &assoc) == 1 && s.kdp_pending[0].used);
+	CHECK(!ks_mtk_test_last_ioctl(&oid, &ioctl_bss, wrapper, sizeof(wrapper), &ioctl_len));
+	CHECK(oid == KS_OID_FT_QUERY && ioctl_len == 227 && !wrapper[12 + 0x0d]);
+	for (i = 12 + KS_KDP_ELEMENT_LEN; i < sizeof(wrapper); i++) CHECK(!wrapper[i]);
+
+	CHECK(!ks_kdp_from_rrb(&response, sta, (uint8_t *) "keenetic-r0", 11,
+			       n0, r1, n1, key, r0mac, 0x10, 120, NULL));
+	memset(fa1, 0, sizeof(fa1)); fa1[12] = fa1[13] = 0xee; fa1[0x20] = 0xa1;
+	ks_put_be32(fa1 + 0x2a, KS_KDP_ELEMENT_EXT_LEN); memcpy(fa1 + 0x2e, &corr, 4);
+	memcpy(fa1 + 0x32, wrapper + 12, KS_KDP_ELEMENT_EXT_LEN);
+	memcpy(fa1 + 0x32 + 7, response.raw + 7, sizeof(response.raw) - 7);
+	fa1[0x32 + 0x0d] = 32; memcpy(fa1 + 0x32 + 0xa7, key, 32);
+	CHECK(!ks_kdp_parse_signala1(fa1, sizeof(fa1), &got, &parsed));
+	CHECK(got == corr && !memcmp(parsed.raw, response.raw, sizeof(response.raw)));
+	for (i = 0; i < sizeof(fa1); i++) CHECK(ks_kdp_parse_signala1(fa1, i, &got, &parsed) < 0);
+
+	fa1[0x32 + 0x0d] = 48;
+	CHECK(ks_kdp_parse_signala1(fa1, sizeof(fa1), &got, &parsed) < 0);
+	CHECK(ks_mtk_test_packet(&s, fa1, sizeof(fa1), 9) == 1 && s.kdp_pending[0].used);
+	fa1[0x32 + 0x0d] = 0;
+	CHECK(ks_kdp_parse_signala1(fa1, sizeof(fa1), &got, &parsed) < 0);
+	fa1[0x32 + 0x0d] = 32; fa1[0x32 + 0xa7 + 31] ^= 1;
+	CHECK(ks_kdp_parse_signala1(fa1, sizeof(fa1), &got, &parsed) < 0);
+	CHECK(ks_mtk_test_packet(&s, fa1, sizeof(fa1), 9) == 1 && s.kdp_pending[0].used);
+	fa1[0x32 + 0xa7 + 31] ^= 1;
+	ks_mtk_test_counts(&rrb_count, &ioctl_count);
+	CHECK(!rrb_count && ioctl_count == 1);
+
+	CHECK(ks_mtk_test_packet(&s, fa1, sizeof(fa1), 9) == 1 && !s.kdp_pending[0].used);
+	ks_mtk_test_counts(&rrb_count, &ioctl_count);
+	CHECK(rrb_count == 1 && ioctl_count == 1);
+
+	ks_secure_clear(key, sizeof(key)); ks_secure_clear(fa1, sizeof(fa1));
+	ks_secure_clear(wrapper, sizeof(wrapper)); ks_secure_clear(&response, sizeof(response));
+	ks_secure_clear(&parsed, sizeof(parsed));
+	return 0;
+}
+
 static int test_association(void)
 {
 	struct ks_state s;
@@ -1947,17 +2041,54 @@ static int test_rrb_logging(void)
 static const uint8_t fx_ft_psk[4] = { 0x00, 0x0f, 0xac, 0x04 };
 static const uint8_t fx_ft_sae[4] = { 0x00, 0x0f, 0xac, 0x09 };
 
+static bool fx_ext;
+
 static int fx_miss(struct ks_state *s, unsigned int bss, const uint8_t sta[6], const uint8_t n0[16])
 {
-	uint8_t frame[217] = {0};
+	uint8_t frame[0x32 + KS_KDP_ELEMENT_EXT_LEN] = {0};
+	size_t elen = fx_ext ? KS_KDP_ELEMENT_EXT_LEN : KS_KDP_ELEMENT_LEN;
 	struct ks_kdp_element e;
 
 	kdp_request(&e, sta, NULL, 0, n0, fx_bss[bss]);
 	memcpy(e.raw + 0x9b, "\x00\x0f\xac\x02", 4);
+	if (fx_ext) memcpy(e.raw, "\xff\xff\xd3\x00", 4);
 	frame[12] = frame[13] = 0xee; frame[0x20] = 0xa0;
-	ks_put_be32(frame + 0x2a, KS_KDP_ELEMENT_LEN);
+	ks_put_be32(frame + 0x2a, (uint32_t) elen);
 	memcpy(frame + 0x32, e.raw, sizeof(e.raw));
-	return ks_mtk_test_packet(s, frame, sizeof(frame), 10 + (int) bss) == 1 ? 0 : -1;
+	return ks_mtk_test_packet(s, frame, 0x32 + elen, 10 + (int) bss) == 1 ? 0 : -1;
+}
+
+static int test_signal50(void)
+{
+	static struct ks_state s;
+	static const uint32_t body[] = { 9, 11 };
+	uint8_t sta[6] = { 0x02, 0xa1, 1, 2, 3, 4 }, got[6], frame[61], wrapper[KS_KDP_WRAPPER_LEN];
+	struct ks_kdp_element e;
+	unsigned int rrb, ioctls;
+	size_t i, j, n, len;
+	uint16_t oid;
+	int bss;
+
+	for (i = 0; i < sizeof(body) / sizeof(body[0]); i++) {
+		n = 0x32 + body[i];
+		memset(frame, 0, sizeof(frame));
+		frame[12] = frame[13] = 0xee; frame[0x20] = 0x50;
+		ks_put_be32(frame + 0x2a, body[i]); memcpy(frame + 0x34, sta, 6);
+		CHECK(!ks_kdp_parse_signal50(frame, n, 10, &e, got) && !memcmp(got, sta, 6));
+		for (j = 0; j < n; j++) CHECK(ks_kdp_parse_signal50(frame, j, 10, &e, got) < 0);
+
+		fx_state(&s); ks_mtk_test_reset();
+		CHECK(ks_mtk_test_packet(&s, frame, n, 10) == 1 && s.kdp_pending[0].used);
+		ks_mtk_test_counts(&rrb, &ioctls);
+		CHECK(!rrb && ioctls == 1);
+		CHECK(!ks_mtk_test_last_ioctl(&oid, &bss, wrapper, sizeof(wrapper), &len));
+		CHECK(oid == KS_OID_FT_QUERY && !bss && len == 227 && !memcmp(wrapper + 12 + 0x07, sta, 6));
+	}
+	for (i = 0; i < 16; i++) {
+		ks_put_be32(frame + 0x2a, (uint32_t) i);
+		CHECK(!ks_kdp_parse_signal50(frame, sizeof(frame), 10, &e, got) == (i == 9 || i == 11));
+	}
+	return 0;
 }
 
 static int fx_key_frame(struct ks_state *s, uint8_t subtype, unsigned int bss, const uint8_t sta[6],
@@ -1997,6 +2128,9 @@ static int fx_inserted_akm(uint8_t akm[4])
 	struct ks_kdp_element e;
 
 	if (mock_priv_oid != KS_OID_FT_INSERT || mock_priv_len != KS_KDP_WRAPPER_LEN ||
+	    mock_priv_len != 227 || mock_priv[12 + 0x0d] != 32 ||
+	    memcmp(mock_priv + 12 + 0xa7, mock_priv + 12 + 0x71, 32) ||
+	    memcmp(mock_priv + 12 + 0xc7, (uint8_t[16]) {0}, 16) ||
 	    ks_kdp_parse_element(mock_priv + 12, KS_KDP_ELEMENT_LEN, &e) ||
 	    memcmp(e.raw + 0x97, "\x00\x0f\xac\x04", 4)) return -1;
 	memcpy(akm, ks_kdp_akm(&e), 4);
@@ -2039,23 +2173,25 @@ static int test_ft_akm(void)
 
 	mock_wext = mock_priv_on = true;
 	for (i = 0; i < sizeof(pull) / sizeof(pull[0]); i++) {
-		for (j = 0; j < 2; j++) {
+		for (j = 0; j < 4; j++) {
+			fx_ext = j > 1;
 			fx_state(&s); s.ioctl_fd = 1; ks_mtk_test_reset();
 			mock_sta_rsn = pull[i].map; mock_sta_rsn_error = pull[i].error;
 			mock_sta_rsn_calls = 0; mock_priv_oid = 0;
-			CHECK(!fx_miss(&s, (unsigned int) j, sta, n0));
+			CHECK(!fx_miss(&s, (unsigned int) (j & 1), sta, n0));
 			CHECK(mock_sta_rsn_calls == 1 && mock_priv_oid == 0x0551 && mock_priv_len == 22);
-			CHECK(!strcmp(mock_priv_if, j ? "rax0" : "ra0"));
+			CHECK(!strcmp(mock_priv_if, (j & 1) ? "rax0" : "ra0"));
 			CHECK(!memcmp(mock_priv, sta, 6) && !memcmp(mock_priv + 6, (uint8_t[16]) {0}, 16));
 			ks_mtk_test_counts(&rrb, &ioctls);
 			CHECK(rrb == 1 && !ioctls && s.pull_pending[0].used);
-			CHECK(!fx_key_frame(&s, 2, (unsigned int) j, sta, n0, n++, frame, &flen));
+			CHECK(!fx_key_frame(&s, 2, (unsigned int) (j & 1), sta, n0, n++, frame, &flen));
 			CHECK(!ks_rrb_handle_frame(&s, frame, flen));
 			CHECK(!fx_inserted_akm(akm) && !memcmp(akm, pull[i].want, 4));
 			CHECK(!s.pull_pending[0].used);
 			CHECK(!memcmp(s.pull_pending[0].akm, (uint8_t[4]) {0}, 4));
 		}
 	}
+	fx_ext = false;
 
 	fx_state(&s); s.ioctl_fd = 1; ks_mtk_test_reset();
 	mock_sta_rsn = 0x280; mock_sta_rsn_error = false; mock_sta_rsn_calls = 0;
@@ -2168,6 +2304,8 @@ int main(void)
 	n++;
 	if (test_kdp()) return 1;
 	n++;
+	if (test_kdp_keenetic52()) return 1;
+	n++;
 	if (test_association()) return 1;
 	n++;
 	if (test_rrb()) return 1;
@@ -2189,6 +2327,8 @@ int main(void)
 	if (test_rrb_resync()) return 1;
 	n++;
 	if (test_rrb_logging()) return 1;
+	n++;
+	if (test_signal50()) return 1;
 	n++;
 	if (test_ft_akm()) return 1;
 	n++;
