@@ -521,6 +521,11 @@ void ks_backend_close(struct ks_state *s)
 	s->n_sinks = 0;
 }
 
+#ifdef KS_TEST
+static bool test_query_fails[2];
+static bool test_query_failing(const uint8_t *req);
+#endif
+
 static int priv_ioctl(struct ks_state *s, int bss, uint16_t oid, uint8_t *buf, size_t len)
 {
 	struct iwreq wrq;
@@ -529,7 +534,8 @@ static int priv_ioctl(struct ks_state *s, int bss, uint16_t oid, uint8_t *buf, s
 #ifdef KS_TEST
 	if (s->ioctl_fd == -2 && len <= sizeof(test_ioctl)) {
 		memcpy(test_ioctl, buf, len); test_ioctl_len = len;
-		test_oid = oid; test_bss = bss; test_ioctl_count++; return 0;
+		test_oid = oid; test_bss = bss; test_ioctl_count++;
+		return oid == KS_OID_FT_QUERY && test_query_failing(buf) ? -1 : 0;
 	}
 #endif
 	if (s->ioctl_fd < 0) return -1;
@@ -878,6 +884,9 @@ int ks_backend_handle_netlink(struct ks_state *s)
 				for (i = 0; i < KS_MAX_KDP_PENDING; i++)
 					if (s->kdp_pending[i].used && s->kdp_pending[i].source_bss == bss)
 						ks_secure_clear(&s->kdp_pending[i], sizeof(s->kdp_pending[i]));
+				for (i = 0; i < KS_MAX_KDP_CACHE; i++)
+					if (s->kdp_cache[i].source_bss == bss)
+						ks_secure_clear(&s->kdp_cache[i], sizeof(s->kdp_cache[i]));
 				for (i = 0; i < KS_MAX_RRB_PENDING; i++)
 					if (s->pull_pending[i].used && s->pull_pending[i].target_bss == bss)
 						ks_secure_clear(&s->pull_pending[i], sizeof(s->pull_pending[i]));
@@ -911,6 +920,19 @@ int ks_backend_handle_netlink(struct ks_state *s)
 #define KDP_KEY_LEN    0x0d
 #define KDP_PMK_R1_EXT 0xa7
 #define KDP_PMK_R1_LEN 32
+
+#ifdef KS_TEST
+static bool test_query_failing(const uint8_t *req)
+{
+	return test_query_fails[!memcmp(req + 12 + KDP_PMKR0NAME, (uint8_t[16]) {0}, 16)];
+}
+
+void ks_mtk_test_query_fail(bool named, bool any)
+{
+	test_query_fails[0] = named;
+	test_query_fails[1] = any;
+}
+#endif
 
 static const uint8_t ccmp[4] = { 0x00, 0x0f, 0xac, 0x04 };
 static const uint8_t ft_sae[4] = { 0x00, 0x0f, 0xac, 0x09 };
@@ -1074,7 +1096,7 @@ static bool pending_same(const struct ks_kdp_pending *p, int source_bss,
 static void kdp_failure(struct ks_state *s, bool pull, int source_bss,
 			const uint8_t sta[6], const char *reason)
 {
-	enum ks_log_level level = pull ? KS_LOG_WARN : KS_LOG_DEBUG;
+	enum ks_log_level level = pull ? KS_LOG_WARN : KS_LOG_INFO;
 	uint64_t now = ks_now_ms();
 	const char *ifname = "unknown";
 	char mac[18];
@@ -1088,46 +1110,153 @@ static void kdp_failure(struct ks_state *s, bool pull, int source_bss,
 	       pull ? "pull" : "prewarm", ifname, mac, reason);
 }
 
-static int pending_miss(struct ks_state *s, struct ks_kdp_pending *p,
-			const char *reason)
+static int kdp_query(struct ks_state *s, const struct ks_kdp_pending *p, bool named)
 {
-	struct ks_kdp_pending q;
+	struct ks_bss *bss = &s->cfg.bss[p->source_bss];
+	struct ks_kdp_element q;
 	int rc;
 
-	kdp_failure(s, p->rrb_pull, p->source_bss, p->sta, reason);
-	if (!p->rrb_pull) { ks_secure_clear(p, sizeof(*p)); return -1; }
+	memset(&q, 0, sizeof(q));
+	memcpy(q.raw, "\xff\xff\x00\xa3\x00\x0e\x2e", 7);
+	memcpy(q.raw + KDP_STA, p->sta, 6);
+	memcpy(q.raw + KDP_R0KH_ID, bss->r0kh_id, bss->r0kh_id_len);
+	q.raw[KDP_R0KH_LEN] = (uint8_t) bss->r0kh_id_len;
+	if (named) memcpy(q.raw + KDP_PMKR0NAME, p->pmkr0name, 16);
+	memcpy(q.raw + KDP_R1KH, p->target_r1kh, 6);
+	memcpy(q.raw + KDP_S1KH, p->sta, 6);
+	rc = ks_backend_ft_query(s, p->source_bss, &q, p->correlation);
+	ks_secure_clear(&q, sizeof(q));
+	return rc;
+}
+
+static void kdp_cache_store(struct ks_state *s, int source_bss,
+			    const struct ks_kdp_element *e, uint64_t now)
+{
+	struct ks_kdp_cached *c, *to = NULL;
+	uint64_t life = ks_kdp_lifetime(e);
+	size_t i;
+
+	if (life > KS_KDP_CACHE_S) life = KS_KDP_CACHE_S;
+	for (i = 0; i < KS_MAX_KDP_CACHE; i++) {
+		c = &s->kdp_cache[i];
+		if (c->expires_ms > now && c->source_bss == source_bss &&
+		    ks_mac_equal(c->element.raw + KDP_STA, e->raw + KDP_STA) &&
+		    ks_mac_equal(c->element.raw + KDP_R1KH, e->raw + KDP_R1KH) &&
+		    !memcmp(c->element.raw + KDP_PMKR0NAME, e->raw + KDP_PMKR0NAME, 16)) {
+			to = c;
+			break;
+		}
+		if (!to || c->expires_ms < to->expires_ms) to = c;
+	}
+	to->source_bss = source_bss;
+	to->expires_ms = now + life * 1000;
+	memcpy(&to->element, e, sizeof(to->element));
+}
+
+static void kdp_cache_drop(struct ks_state *s, const uint8_t sta[6])
+{
+	size_t i;
+
+	for (i = 0; i < KS_MAX_KDP_CACHE; i++)
+		if (ks_mac_equal(s->kdp_cache[i].element.raw + KDP_STA, sta))
+			ks_secure_clear(&s->kdp_cache[i], sizeof(s->kdp_cache[i]));
+}
+
+static bool kdp_cache_find(const struct ks_state *s, const struct ks_kdp_pending *p,
+			   uint64_t now, struct ks_kdp_element *out)
+{
+	const struct ks_bss *bss = &s->cfg.bss[p->source_bss];
+	size_t i;
+
+	for (i = 0; i < KS_MAX_KDP_CACHE; i++) {
+		const struct ks_kdp_cached *c = &s->kdp_cache[i];
+		const uint8_t *e = c->element.raw;
+
+		if (c->expires_ms < now + 1000 || c->source_bss != p->source_bss ||
+		    !ks_mac_equal(e + KDP_STA, p->sta) ||
+		    !ks_mac_equal(e + KDP_R1KH, p->target_r1kh) ||
+		    memcmp(e + KDP_PMKR0NAME, p->pmkr0name, 16) ||
+		    !ks_mac_equal(e + KDP_R0KH_MAC, bss->bssid) ||
+		    e[KDP_R0KH_LEN] != bss->r0kh_id_len ||
+		    memcmp(e + KDP_R0KH_ID, bss->r0kh_id, bss->r0kh_id_len)) continue;
+		memcpy(out, &c->element, sizeof(*out));
+		ks_put_le32(out->raw + KDP_LIFETIME, (uint32_t) ((c->expires_ms - now) / 1000));
+		return true;
+	}
+	return false;
+}
+
+static bool kdp_station_here(struct ks_state *s, const struct ks_kdp_pending *p)
+{
+	struct ks_station *st = ks_station_get(s, p->sta, false);
+
+	return st && st->connected && st->bss_index >= 0 &&
+		(size_t) st->bss_index < s->cfg.n_bss &&
+		s->cfg.bss[st->bss_index].active &&
+		!strcmp(s->cfg.bss[st->bss_index].ssid, s->cfg.bss[p->source_bss].ssid);
+}
+
+static int pending_miss(struct ks_state *s, struct ks_kdp_pending *p,
+			const char *reason, bool refused)
+{
+	struct ks_kdp_element known;
+	struct ks_kdp_pending q;
+	char mac[18], why[96];
+	bool found = false;
+	int rc;
+
+	if (!p->rrb_pull) {
+		kdp_failure(s, false, p->source_bss, p->sta, reason);
+		ks_secure_clear(p, sizeof(*p));
+		return -1;
+	}
 	memcpy(&q, p, sizeof(q)); ks_secure_clear(p, sizeof(*p));
-	rc = ks_rrb_send_resp(s, q.peer_index, q.source_bss, q.nonce, q.sta, NULL);
+	if (q.source_bss >= 0 && (size_t) q.source_bss < s->cfg.n_bss &&
+	    s->cfg.bss[q.source_bss].active && s->cfg.bss[q.source_bss].mtk_kdp) {
+		bool have = kdp_cache_find(s, &q, ks_now_ms(), &known);
+		bool here = kdp_station_here(s, &q);
+		int other = -3;
+
+		found = have && here;
+		if (!found && (have || refused)) other = kdp_query(s, &q, false);
+		if (have && !other) found = true;
+		if (other == -1 && !here) kdp_cache_drop(s, q.sta);
+		if (have && !found) ks_secure_clear(&known, sizeof(known));
+		if (!found && !other) {
+			snprintf(why, sizeof(why), "%s, driver only has another login", reason);
+			reason = why;
+		}
+	}
+	if (found) {
+		ks_mac_format(q.sta, mac);
+		ks_log(KS_LOG_INFO, "KDP pull on %s for %s answered from an earlier login",
+		       s->cfg.bss[q.source_bss].ifname, mac);
+	} else
+		kdp_failure(s, true, q.source_bss, q.sta, reason);
+	rc = ks_rrb_send_resp(s, q.peer_index, q.source_bss, q.nonce, q.sta,
+			      found ? &known : NULL);
+	if (found) ks_secure_clear(&known, sizeof(known));
 	ks_secure_clear(&q, sizeof(q));
 	return rc;
 }
 
 static int pending_submit(struct ks_state *s, struct ks_kdp_pending *p)
 {
-	struct ks_kdp_element q;
 	struct ks_bss *bss;
 	int rc;
 
 	if (p->source_bss < 0 || (size_t) p->source_bss >= s->cfg.n_bss)
-		return pending_miss(s, p, "source BSS unavailable");
+		return pending_miss(s, p, "source BSS unavailable", false);
 	bss = &s->cfg.bss[p->source_bss];
 	if (!bss->active || !bss->mtk_kdp || !bss->r0kh_id_len ||
 	    bss->ifindex != p->source_ifindex)
-		return pending_miss(s, p, "source BSS changed before query submission");
-	memset(&q, 0, sizeof(q));
-	memcpy(q.raw, "\xff\xff\x00\xa3\x00\x0e\x2e", 7);
-	memcpy(q.raw + KDP_STA, p->sta, 6);
-	memcpy(q.raw + KDP_R0KH_ID, bss->r0kh_id, bss->r0kh_id_len);
-	q.raw[KDP_R0KH_LEN] = (uint8_t) bss->r0kh_id_len;
-	memcpy(q.raw + KDP_PMKR0NAME, p->pmkr0name, 16);
-	memcpy(q.raw + KDP_R1KH, p->target_r1kh, 6);
-	memcpy(q.raw + KDP_S1KH, p->sta, 6);
-	rc = ks_backend_ft_query(s, p->source_bss, &q, p->correlation);
-	ks_secure_clear(&q, sizeof(q));
+		return pending_miss(s, p, "source BSS changed before query submission", false);
+	rc = kdp_query(s, p, true);
 	if (rc == -3) return 0;
 	if (rc)
 		return pending_miss(s, p,
-			    rc == -2 ? "TCP/3517 unavailable" : "driver query submission failed");
+			    rc == -2 ? "TCP/3517 unavailable" : "driver query submission failed",
+			    rc != -2);
 	p->submitted = true;
 	return 0;
 }
@@ -1256,29 +1385,30 @@ int ks_kdp_handle_response(struct ks_state *s, int ifindex, uint32_t correlation
 		}
 		peer = p->peer_index;
 		if (p->source_bss < 0 || (size_t) p->source_bss >= s->cfg.n_bss)
-			return pending_miss(s, p, "source BSS unavailable");
+			return pending_miss(s, p, "source BSS unavailable", false);
 		if (e[KDP_R0KH_LEN] != s->cfg.bss[p->source_bss].r0kh_id_len ||
 		    memcmp(e + KDP_R0KH_ID, s->cfg.bss[p->source_bss].r0kh_id,
 			   e[KDP_R0KH_LEN]))
-			return pending_miss(s, p, "driver returned another R0KH-ID");
+			return pending_miss(s, p, "driver returned another R0KH-ID", false);
 		if (!ks_mac_equal(e + KDP_R0KH_MAC, s->cfg.bss[p->source_bss].bssid)) {
 			char want[18], got[18], reason[80];
 
 			ks_mac_format(s->cfg.bss[p->source_bss].bssid, want);
 			ks_mac_format(e + KDP_R0KH_MAC, got);
 			snprintf(reason, sizeof(reason), "driver selected BSS %s, expected %s", got, want);
-			return pending_miss(s, p, reason);
+			return pending_miss(s, p, reason, false);
 		}
 		if (!memcmp(e + KDP_PMKR0NAME, (uint8_t[16]) {0}, 16) ||
 		    !memcmp(e + KDP_PMKR1NAME, (uint8_t[16]) {0}, 16) ||
 		    !memcmp(e + KDP_PMK_R1, (uint8_t[32]) {0}, 32))
-			return pending_miss(s, p, "driver returned empty key material");
+			return pending_miss(s, p, "driver returned empty key material", false);
 		if (memcmp(e + KDP_PAIRWISE, ccmp, 4) ||
 		    (memcmp(e + KDP_AKM, ft_sae, 4) && memcmp(e + KDP_AKM, ft_psk, 4)))
-			return pending_miss(s, p, "unsupported driver cipher or AKM");
+			return pending_miss(s, p, "unsupported driver cipher or AKM", false);
 		if (!ks_get_le32(e + KDP_LIFETIME))
-			return pending_miss(s, p, "driver returned zero key lifetime");
+			return pending_miss(s, p, "driver returned zero key lifetime", false);
 		memcpy(&q, p, sizeof(q)); ks_secure_clear(p, sizeof(*p));
+		kdp_cache_store(s, q.source_bss, response, now);
 		rc = q.rrb_pull ?
 			ks_rrb_send_resp(s, peer, q.source_bss, q.nonce, q.sta, response) :
 			ks_rrb_send_push(s, peer, response);
@@ -1302,7 +1432,7 @@ void ks_kdp_expire(struct ks_state *s, uint64_t now)
 				reason = "no matching response; driver answered on another interface";
 			else if (p->response_errors & KDP_RESPONSE_NAME)
 				reason = "no matching response; driver returned another PMKR0Name";
-			(void) pending_miss(s, p, reason);
+			(void) pending_miss(s, p, reason, false);
 		}
 }
 

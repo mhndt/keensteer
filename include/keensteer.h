@@ -14,6 +14,8 @@
 #define KS_MAX_USTEER_PEERS   16
 #define KS_MAX_FT_PEERS       16
 #define KS_MAX_KDP_PENDING    32
+#define KS_MAX_KDP_CACHE     128
+#define KS_KDP_CACHE_S       86400
 #define KS_MAX_RRB_PENDING    32
 #define KS_MAX_R0KH_ID        48
 #define KS_MAX_SSID           32
@@ -138,6 +140,12 @@ struct ks_kdp_element {
 	uint8_t raw[KS_KDP_ELEMENT_LEN];
 };
 
+struct ks_kdp_cached {
+	int source_bss;
+	uint64_t expires_ms;
+	struct ks_kdp_element element;
+};
+
 struct ks_kdp_pending {
 	bool used;
 	bool rrb_pull;
@@ -193,6 +201,7 @@ struct ks_state {
 	struct ks_config cfg;
 	struct ks_station stations[KS_MAX_STA];
 	struct ks_kdp_pending kdp_pending[KS_MAX_KDP_PENDING];
+	struct ks_kdp_cached kdp_cache[KS_MAX_KDP_CACHE];
 	struct ks_rrb_pending rrb_pending[KS_MAX_RRB_PENDING];
 	struct ks_pull_pending pull_pending[KS_MAX_RRB_PENDING];
 	struct ks_sink sinks[KS_MAX_FT_PEERS];
@@ -307,6 +316,7 @@ int ks_mtk_test_last_rrb(uint8_t *buf, size_t cap, size_t *len);
 int ks_mtk_test_last_ioctl(uint16_t *oid, int *bss, uint8_t *buf,
 			   size_t cap, size_t *len);
 void ks_mtk_test_reset(void);
+void ks_mtk_test_query_fail(bool named, bool any);
 void ks_mtk_test_counts(unsigned int *rrb, unsigned int *ioctl);
 int ks_mtk_test_packet(struct ks_state *s, const uint8_t *buf, size_t len,
 		       int ifindex);

@@ -1396,6 +1396,143 @@ static int test_rrb_incoming_pull(void)
 	return 0;
 }
 
+static int memory_pull(struct ks_state *s, const uint8_t key[32], const uint8_t name[16],
+		       uint32_t seqno, const uint8_t *want, uint32_t *life)
+{
+	static const char r0[] = "Keenetic:02:00:00:00:00:11-00";
+	uint8_t local[6] = { 0x02, 2, 2, 2, 2, 2 }, remote[6] = { 0x02, 1, 1, 1, 1, 1 };
+	uint8_t r1[6] = { 0x02, 3, 3, 3, 3, 3 }, sta[6] = { 0x02, 4, 4, 4, 4, 4 };
+	uint8_t nonce[16], seq[12], frame[768];
+	struct ks_rrb_message msg;
+	struct ks_rrb_plain dec;
+	const uint8_t *v;
+	unsigned int before, after;
+	size_t flen, n;
+
+	memset(nonce, (int) seqno, sizeof(nonce));
+	ks_put_le32(seq, s->cfg.ft_peers[0].rx_domain); ks_put_le32(seq + 4, seqno);
+	ks_put_le32(seq + 8, (uint32_t) (ks_now_ms() / 1000));
+	CHECK(!pull_frame(key, remote, local, nonce, seq, (const uint8_t *) r0,
+			  sizeof(r0) - 1, r1, name, sta, frame, &flen));
+	ks_mtk_test_counts(&before, NULL);
+	CHECK(!ks_rrb_handle_frame(s, frame, flen));
+	ks_mtk_test_counts(&after, NULL);
+	CHECK(after == before + 1);
+	CHECK(!ks_mtk_test_last_rrb(frame, sizeof(frame), &flen));
+	CHECK(!ks_rrb_parse_frame(frame, flen, &msg) && msg.subtype == 2);
+	CHECK(!ks_rrb_decrypt(key, &msg, &dec));
+	if (!want) {
+		CHECK(get_tlv(dec.data, dec.len, 10, &v, &n) == 0);
+		return 0;
+	}
+	CHECK(get_tlv(dec.data, dec.len, 10, &v, &n) == 1 && n == 32 && !memcmp(v, want, 32));
+	CHECK(get_tlv(dec.data, dec.len, 12, &v, &n) == 1 && n == 2);
+	if (life) *life = ks_get_le16(v);
+	return 0;
+}
+
+static int test_kdp_memory(void)
+{
+	static const char r0[] = "Keenetic:02:00:00:00:00:11-00";
+	uint8_t key[32], r1[6] = { 0x02, 3, 3, 3, 3, 3 }, sta[6] = { 0x02, 4, 4, 4, 4, 4 };
+	uint8_t bss[6] = { 0x02, 2, 2, 2, 2, 3 }, name[3][16], pmk[3][32], n1[16], other[16];
+	struct ks_kdp_element assoc, e;
+	struct ks_station *st;
+	struct ks_state base, s, t;
+	uint32_t corr, life;
+	unsigned int ioctls, i, used;
+
+	for (i = 0; i < sizeof(key); i++) key[i] = (uint8_t) (i + 1);
+	for (i = 0; i < 3; i++) {
+		memset(name[i], 0x40 + (int) i, 16); memset(pmk[i], 0x80 + (int) i, 32);
+	}
+	memset(n1, 0x99, sizeof(n1)); memset(other, 0x77, sizeof(other));
+	CHECK(inet_pton(AF_INET, "192.0.2.22", &corr) == 1);
+	memset(&base, 0, sizeof(base)); ks_config_defaults(&base.cfg);
+	base.cfg.ft_enabled = true; base.rrb_key_loaded = true;
+	memcpy(base.rrb_key, key, sizeof(key));
+	memcpy(base.transport_mac, (uint8_t[]) { 0x02, 2, 2, 2, 2, 2 }, 6);
+	base.packet_fd = base.ioctl_fd = -2; base.transport_ifindex = 1;
+	base.cfg.n_bss = 2;
+	base.cfg.bss[0].active = base.cfg.bss[0].mtk_kdp = true;
+	base.cfg.bss[0].ifindex = 9; memcpy(base.cfg.bss[0].bssid, bss, 6);
+	memcpy(base.cfg.bss[0].r1kh_id, bss, 6); strcpy(base.cfg.bss[0].ssid, "home");
+	memcpy(base.cfg.bss[0].r0kh_id, r0, sizeof(r0) - 1);
+	base.cfg.bss[0].r0kh_id_len = sizeof(r0) - 1;
+	base.cfg.bss[1].active = base.cfg.bss[1].mtk_kdp = true;
+	base.cfg.bss[1].ifindex = 10; strcpy(base.cfg.bss[1].ssid, "home");
+	memcpy(base.cfg.bss[1].bssid, (uint8_t[]) { 0x02, 2, 2, 2, 2, 4 }, 6);
+	base.cfg.n_ft_peers = 1; base.cfg.ft_peers[0].used = true;
+	base.cfg.ft_peers[0].sink_ready = true;
+	base.cfg.ft_peers[0].peer_ip.s_addr = corr;
+	memcpy(base.cfg.ft_peers[0].transport, (uint8_t[]) { 0x02, 1, 1, 1, 1, 1 }, 6);
+	memcpy(base.cfg.ft_peers[0].bssid, (uint8_t[]) { 0x02, 1, 1, 1, 1, 1 }, 6);
+	memcpy(base.cfg.ft_peers[0].r1kh_id, r1, 6);
+	base.cfg.ft_peers[0].rx_domain = 0x12345679;
+	base.cfg.ft_peers[0].rx_count = 1; base.cfg.ft_peers[0].rx_last[0] = 19;
+	base.cfg.ft_peers[0].tx_domain = 0x87654321;
+	memset(&assoc, 0, sizeof(assoc));
+	memcpy(assoc.raw, "\xff\xff\x00\xa3\x00\x0e\x2e", 7);
+	memcpy(assoc.raw + 0x07, sta, 6); memcpy(assoc.raw + 0x57, sta, 6);
+
+	s = base; ks_mtk_test_reset(); ks_mtk_test_query_fail(false, false);
+	for (i = 0; i < 3; i++) {
+		CHECK(ks_kdp_prewarm_event(&s, 0, &assoc) == 1);
+		CHECK(!ks_kdp_from_rrb(&e, sta, (const uint8_t *) r0, sizeof(r0) - 1, name[i],
+				       r1, n1, pmk[i], bss, 0x10, 604800, NULL));
+		CHECK(!ks_kdp_handle_response(&s, 9, corr, &e));
+	}
+	for (i = used = 0; i < KS_MAX_KDP_CACHE; i++) used += s.kdp_cache[i].expires_ms != 0;
+	CHECK(used == 3);
+
+	ks_mtk_test_query_fail(true, false);
+	CHECK(!memory_pull(&s, key, name[0], 20, pmk[0], &life) && life > 0);
+	CHECK(!memory_pull(&s, key, name[2], 21, pmk[2], NULL));
+	CHECK(!memory_pull(&s, key, other, 22, NULL, NULL));
+	CHECK(strstr(ks_test_log, "another login"));
+
+	t = s; ks_mtk_test_query_fail(true, true);
+	st = ks_station_get(&t, sta, true); CHECK(st);
+	st->connected = true; st->bss_index = 1;
+	ks_mtk_test_counts(NULL, &ioctls);
+	CHECK(!memory_pull(&t, key, name[1], 23, pmk[1], NULL));
+	ks_mtk_test_counts(NULL, &used); CHECK(used == ioctls + 1);
+	CHECK(!memory_pull(&t, key, other, 24, NULL, NULL));
+	CHECK(!memory_pull(&t, key, name[0], 25, pmk[0], NULL));
+	strcpy(t.cfg.bss[1].ssid, "guest");
+	CHECK(!memory_pull(&t, key, name[1], 26, NULL, NULL));
+	for (i = used = 0; i < KS_MAX_KDP_CACHE; i++) used += t.kdp_cache[i].expires_ms != 0;
+	CHECK(!used);
+
+	t = s;
+	CHECK(!memory_pull(&t, key, name[0], 23, NULL, NULL));
+	ks_mtk_test_query_fail(true, false);
+	CHECK(!memory_pull(&t, key, name[0], 24, NULL, NULL));
+
+	t = s; t.cfg.bss[0].bssid[5] ^= 1;
+	CHECK(!memory_pull(&t, key, name[0], 23, NULL, NULL));
+	t = s;
+	for (i = 0; i < KS_MAX_KDP_CACHE; i++)
+		if (t.kdp_cache[i].expires_ms) t.kdp_cache[i].expires_ms = ks_now_ms() + 500;
+	CHECK(!memory_pull(&t, key, name[0], 23, NULL, NULL));
+
+	t = base; ks_mtk_test_query_fail(false, false);
+	for (i = 0; i < KS_MAX_KDP_CACHE + 5; i++) {
+		memset(other, 0, sizeof(other)); other[0] = (uint8_t) (i + 1); other[1] = 1;
+		CHECK(ks_kdp_prewarm_event(&t, 0, &assoc) == 1);
+		CHECK(!ks_kdp_from_rrb(&e, sta, (const uint8_t *) r0, sizeof(r0) - 1, other,
+				       r1, n1, pmk[0], bss, 0x10, 1000 + i, NULL));
+		CHECK(!ks_kdp_handle_response(&t, 9, corr, &e));
+	}
+	for (i = used = 0; i < KS_MAX_KDP_CACHE; i++) {
+		CHECK(t.kdp_cache[i].element.raw[0x41] > 5 || t.kdp_cache[i].element.raw[0x41] == 0);
+		used += t.kdp_cache[i].expires_ms != 0;
+	}
+	CHECK(used == KS_MAX_KDP_CACHE);
+	ks_mtk_test_query_fail(false, false);
+	return 0;
+}
+
 static int test_rrb_dedupe(void)
 {
 	struct ks_state s;
@@ -2313,6 +2450,8 @@ int main(void)
 	if (test_rrb_pull_resp()) return 1;
 	n++;
 	if (test_rrb_incoming_pull()) return 1;
+	n++;
+	if (test_kdp_memory()) return 1;
 	n++;
 	if (test_rrb_dedupe()) return 1;
 	n++;

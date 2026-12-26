@@ -391,6 +391,7 @@ int main(int argc, char **argv)
 out:
 	ks_backend_close(&s);
 	ks_secure_clear(s.kdp_pending, sizeof(s.kdp_pending));
+	ks_secure_clear(s.kdp_cache, sizeof(s.kdp_cache));
 	ks_secure_clear(s.rrb_pending, sizeof(s.rrb_pending));
 	ks_secure_clear(s.pull_pending, sizeof(s.pull_pending));
 	ks_secure_clear(s.rrb_key, sizeof(s.rrb_key));
